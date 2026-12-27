@@ -1,0 +1,168 @@
+<!doctype html><html lang="zh-Hant"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PMA 商品清單</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f5;color:#173636;font:16px system-ui,sans-serif}main{max-width:960px;margin:auto;padding:32px 18px}header,nav,.row,.line{display:flex;align-items:center;gap:12px}header,.row,.line{justify-content:space-between}h1{font-size:24px;margin:0}small,footer{color:#57706e;font-size:13px}button,select,input{font:inherit;border:1px solid #d7e1de;border-radius:10px;background:white;color:inherit;padding:11px 14px;min-width:0}button,select{cursor:pointer}button:hover{border-color:#11806d}button:disabled{opacity:.6}#load,nav .active{background:#006e5d;color:white;border-color:#006e5d;font-weight:600}#load{padding:11px 23px}article{background:#123d3c;color:white;border-radius:17px;margin:22px 0;padding:21px}article .line{align-items:baseline;flex-wrap:wrap}strong{font-size:26px}progress{width:100%;height:9px;appearance:none;border:0;border-radius:10px;overflow:hidden;background:#446360;margin:14px 0 9px}progress::-webkit-progress-bar{background:#446360}progress::-webkit-progress-value{background:#76e3b7}article small{color:#d0e3df}nav{margin-bottom:18px;gap:6px}nav button{flex:1}#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:10px;margin-top:16px}.row{text-align:left;padding:15px}.row small{display:block;margin-top:4px}.row i{background:#bcc9c8;width:42px;flex:none;border-radius:20px;padding:3px}.row i:before{content:'';display:block;width:18px;height:18px;background:white;border-radius:50%}.row[aria-checked=true] i{background:#007962}.row[aria-checked=true] i:before{margin-left:auto}.row[aria-checked=false]{background:#eef1f0;color:#607371}input,select{width:100%}select{margin:7px 0 12px}table{background:white;width:100%;border-collapse:collapse;text-align:left}th,td{padding:12px;border-bottom:1px solid #e0e9e6;overflow-wrap:anywhere}th{background:#e2ece9}td:first-child{width:100px;color:#006e5d;font:16px monospace}footer{text-align:center;margin:28px 0}a{color:inherit}#pages{margin-top:12px}#msg{color:#914009}#msg:empty{display:none}[hidden]{display:none!important}
+#pages{position:sticky;bottom:0;background:#f4f6f5;padding:10px 0 max(10px,env(safe-area-inset-bottom));gap:4px}
+#copy{background:#006e5d;color:white;flex:1}
+#number{float:right}td:last-child{width:76px;text-align:right}td button{padding:10px;color:#87411e;white-space:nowrap}
+#notice{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);background:#123d3c;color:white;padding:10px 16px;border-radius:10px;width:max-content;max-width:90%;pointer-events:none}
+#notice:empty{display:none}
+@media(max-width:480px){main{padding:18px 12px}td,th{padding:8px 4px}td:first-child{width:69px}td:last-child{width:64px}#pages button{padding:12px 8px}}
+</style>
+<main>
+<header><h1>PMA 商品清單</h1><button id="load">載入</button></header>
+<article><div class="line"><span id="count"></span><span id="total"></span></div><progress id="progress" aria-label="已關閉比例"></progress><br><small id="time"></small></article>
+<p role="status" id="msg"></p>
+<nav><button id="switchTab" class="active">開關</button><button id="dataTab">資料</button></nav>
+<section id="settings"><input id="filter" type="search" placeholder="搜尋 PMA 類別" aria-label="搜尋 PMA 類別"><div id="grid"></div></section>
+<section id="data" hidden><label>剩餘的 PMA 項目<select id="choice"></select></label>
+<input type="search" id="query" placeholder="搜尋品號或商品名稱" aria-label="搜尋品號或商品名稱">
+<span id="number"></span><p id="result"></p><table><thead><tr><th>品號</th><th>商品名稱</th><th>操作</th></tr></thead><tbody id="items"></tbody></table>
+<div id="pages" class="line"><button id="prev">上一頁</button><button id="copy">全部複製</button><button id="next">下一頁</button></div></section>
+<div id="notice" role="status"></div><footer>資料來源 <a href="https://7-11howhowfun.netlify.app/" target="_blank" rel="noopener">7-11 商品號快速查詢系統</a><p>開關、隱藏和複製進度保存在此瀏覽器。按「載入」取得最新清單。</p></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id),fmt=n=>n.toLocaleString('zh-TW')
+let groups=new Map(),off=new Set(),db,page=0,stamp='',selected=''
+function storage(key,value){
+ return new Promise((resolve,reject)=>{
+ const tx=db.transaction('pma',value===undefined?'readonly':'readwrite'),s=tx.objectStore('pma')
+ const req=value===undefined?s.get(key):s.put(value,key)
+ tx.oncomplete=()=>resolve(req.result)
+ tx.onabort=()=>reject(tx.error)
+ })
+}
+let flags=new Map(),current=[],busy=false,timer
+const visible=([id])=>!flags.get(id)?.copied&&!flags.get(id)?.disable
+const remaining=rows=>rows.filter(visible).length
+function notice(text){
+ clearTimeout(timer);$('notice').textContent=text
+ timer=setTimeout(()=>$('notice').textContent='',3200)
+}
+async function mark(rows,field){
+ if(busy||!rows.length)return
+ busy=true
+ let written=false
+ try{
+  if(field==='copied'){
+   await navigator.clipboard.writeText(rows.map(([id,name])=>id+name).join('\n\n'))
+   written=true
+  }
+  const tx=db.transaction('pma','readwrite'),store=tx.objectStore('pma')
+  const changes=[]
+  for(const [id] of rows){
+   const read=store.get('flag:'+id)
+   read.onsuccess=()=>{
+    const status={copied:false,disable:false,...read.result,[field]:true}
+    changes.push([id,status]);store.put(status,'flag:'+id)
+   }
+  }
+  await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error)})
+  for(const [id,status] of changes)flags.set(id,status)
+  draw(true)
+  notice(written?'已複製 '+rows.length+' 筆':'已隱藏 '+rows[0][0])
+ }catch{
+  notice(written?'已複製，但進度儲存失敗':field==='copied'?'複製失敗，請允許剪貼簿存取。清單未變更':'隱藏失敗，請檢查儲存空間')
+ }finally{busy=false}
+}
+$('copy').onclick=()=>mark(current,'copied')
+function populate(snapshot){
+ groups.clear()
+ for(const row of snapshot.rows){
+ const p=row[2]
+ if(!groups.has(p))groups.set(p,[])
+ groups.get(p).push(row)
+ }
+ stamp=snapshot.time
+ draw()
+}
+function draw(keep=false){
+ const open=[...groups.keys()].filter(p=>!off.has(p)),n=groups.size-open.length
+ $('count').innerHTML='已關閉 <strong>'+n+'</strong> / '+groups.size+' 類'
+ $('total').textContent='剩餘 '+open.length+' 類 · '+fmt(open.reduce((a,p)=>a+remaining(groups.get(p)),0))+' 筆'
+ $('progress').max=groups.size||1;$('progress').value=n
+ $('time').textContent=stamp?'上次載入 '+stamp:'首次使用請按「載入」取得商品資料'
+ $('choice').replaceChildren(...open.map(p=>new Option(p+'（'+fmt(remaining(groups.get(p)))+' 筆）',p)))
+ if(!open.length)$('choice').add(new Option(groups.size?'所有 PMA 都已關閉':'尚未載入',''))
+ $('choice').disabled=!open.length
+ if(open.includes(selected))$('choice').value=selected
+ if(keep)list();else change();cards()
+}
+function cards(){
+ const grid=$('grid');grid.replaceChildren()
+ for(const [p,rows] of groups){
+ if(!p.toLowerCase().includes($('filter').value.trim().toLowerCase()))continue
+ const b=document.createElement('button'),enabled=!off.has(p)
+ b.className='row';b.setAttribute('role','switch');b.setAttribute('aria-checked',enabled)
+ b.innerHTML='<span><b></b><small></small></span><i></i>'
+ b.querySelector('b').textContent=p
+ b.querySelector('small').textContent=(enabled?'開啟':'關閉')+' · '+fmt(remaining(rows))+' 筆'
+ b.onclick=async()=>{
+ enabled?off.add(p):off.delete(p)
+ draw()
+ try{await storage('off',[...off])}catch{$('msg').textContent='開關進度儲存失敗，請檢查瀏覽器儲存空間。'}
+ }
+ grid.append(b)
+ }
+ if(groups.size&&!grid.children.length)grid.textContent='找不到相符的類別'
+}
+function change(){selected=$('choice').value;$('query').value='';page=0;list()}
+function list(){
+ const q=$('query').value.trim().toLowerCase()
+ const rows=(groups.get(selected)||[]).filter(visible).filter(([id,name])=>id.includes(q)||name.toLowerCase().includes(q))
+ const pages=Math.ceil(rows.length/100)
+ page=Math.min(page,Math.max(0,pages-1))
+ current=rows.slice(page*100,page*100+100)
+ $('result').textContent=fmt(rows.length)+' 筆商品'
+ $('items').replaceChildren()
+ for(const [id,name] of current){
+ const tr=$('items').insertRow();tr.insertCell().textContent=id;tr.insertCell().textContent=name
+ const hide=document.createElement('button')
+ hide.textContent='隱藏';hide.onclick=()=>mark([[id,name]],'disable')
+ tr.insertCell().append(hide)
+ }
+ $('pages').hidden=!pages;$('number').textContent=pages?(page+1)+' / '+pages:''
+ $('prev').disabled=!page;$('next').disabled=page+1>=pages
+}
+$('prev').onclick=()=>{page--;list()};$('next').onclick=()=>{page++;list()}
+$('choice').onchange=change;$('query').oninput=()=>{page=0;list()};$('filter').oninput=cards
+for(const id of ['switchTab','dataTab'])$(id).onclick=()=>{
+ const data=id==='dataTab'
+ $('settings').hidden=data;$('data').hidden=!data
+ $('switchTab').classList.toggle('active',!data);$('dataTab').classList.toggle('active',data)
+}
+$('load').disabled=true
+$('load').onclick=async()=>{
+ $('load').disabled=true;$('load').textContent='載入中…';$('msg').textContent=''
+ try{
+ const res=await fetch(location.hostname==='127.0.0.1'?'/api/products':'./products.json',{cache:'no-store'})
+ if(!res.ok)throw Error()
+ const rows=await res.json()
+ if(!rows.length||!rows.every(r=>Array.isArray(r)&&r.length===3))throw Error()
+ const snapshot={rows,time:new Date().toLocaleString('zh-TW')}
+ await storage('snapshot',snapshot);populate(snapshot)
+ }catch{$('msg').textContent='載入失敗，請檢查連線或儲存空間。原有資料已保留。'}
+ finally{$('load').disabled=false;$('load').textContent='載入'}
+}
+draw()
+const req=indexedDB.open(location.pathname.startsWith('/pma-tool/')?'pma-tool-711':'pma711',1)
+req.onupgradeneeded=()=>req.result.createObjectStore('pma')
+req.onerror=()=>{$('msg').textContent='無法開啟瀏覽器儲存空間。'}
+req.onsuccess=async()=>{
+ db=req.result
+ const cursor=db.transaction('pma').objectStore('pma').openCursor(IDBKeyRange.bound('flag:','flag;'))
+ await new Promise((resolve,reject)=>{
+  cursor.onerror=()=>reject(cursor.error)
+  cursor.onsuccess=()=>{
+   const c=cursor.result
+   if(!c)return resolve()
+   flags.set(c.key.slice(5),c.value);c.continue()
+  }
+ })
+ off=new Set(await storage('off'))
+ const saved=await storage('snapshot')
+ if(saved)populate(saved)
+ $('load').disabled=false
+}
+</script></html>
